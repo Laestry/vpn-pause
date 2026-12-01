@@ -1,0 +1,16 @@
+# Your personal settings (allowed IPs, app list)
+config.sh
+
+# Logs
+*.log
+
+# macOS
+.DS_Store
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Build output
+build/

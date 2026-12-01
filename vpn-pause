@@ -1,0 +1,228 @@
+#!/bin/bash
+# vpn-pause: pause chosen apps when the VPN drops, resume them when it's back.
+# Pausing uses SIGSTOP/SIGCONT: a paused app runs no code and sends nothing,
+# and picks up exactly where it left off. No admin rights needed.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CONFIG="${VPN_PAUSE_CONFIG:-$SCRIPT_DIR/config.sh}"
+LABEL="local.vpn-pause"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOGFILE="$HOME/Library/Logs/vpn-pause.log"
+
+# Defaults (config.sh overrides these)
+APPS=()
+ALLOWED=()
+INTERVAL=2
+TIMEOUT=2
+KILL_AFTER=0
+NOTIFY=1
+IP_SERVICES=(https://api.ipify.org https://ipv4.icanhazip.com https://checkip.amazonaws.com)
+
+[ -f "$CONFIG" ] && . "$CONFIG"
+
+log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+
+notify() {
+  [ "$NOTIFY" = 1 ] || return 0
+  osascript -e "display notification \"$1\" with title \"vpn-pause\"" >/dev/null 2>&1 &
+}
+
+# Current public IPv4, or nothing if no service answered.
+get_ip() {
+  local s ip
+  for s in "${IP_SERVICES[@]}"; do
+    ip=$(curl -4 -fsS --max-time "$TIMEOUT" "$s" 2>/dev/null | tr -d '[:space:]')
+    if printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  return 1
+}
+
+is_allowed() {
+  local ip="$1" a
+  [ -n "$ip" ] || return 1
+  for a in ${ALLOWED[@]+"${ALLOWED[@]}"}; do
+    case "$a" in
+      *.) case "$ip" in "$a"*) return 0 ;; esac ;;
+      *)  [ "$ip" = "$a" ] && return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Network interface carrying the default route (e.g. utun4 with VPN, en0 without).
+default_iface() {
+  route -n get default 2>/dev/null | awk '/interface:/{print $2}'
+}
+
+# PIDs of the configured apps plus all their descendants.
+find_pids() {
+  local app pids="" frontier next p
+  for app in ${APPS[@]+"${APPS[@]}"}; do
+    case "$app" in
+      *.app) pids="$pids $(pgrep -f "/$(printf '%s' "$app" | sed 's/\./\\./g')/")" ;;
+      *)     pids="$pids $(pgrep -x "$app")" ;;
+    esac
+  done
+  frontier="$pids"
+  while [ -n "$(printf '%s' "$frontier" | tr -d '[:space:]')" ]; do
+    next=""
+    for p in $frontier; do next="$next $(pgrep -P "$p")"; done
+    pids="$pids $next"
+    frontier="$next"
+  done
+  printf '%s\n' $pids | grep -Ev "^($$|$PPID)?$" | sort -un | tr '\n' ' '
+}
+
+FROZEN=""
+
+freeze() {
+  local pids
+  pids=$(find_pids)
+  [ -n "${pids// /}" ] || return 0
+  kill -STOP $pids 2>/dev/null
+  FROZEN=$(printf '%s\n' $FROZEN $pids | sort -un | tr '\n' ' ')
+}
+
+unfreeze() {
+  kill -CONT $FROZEN $(find_pids) 2>/dev/null
+  FROZEN=""
+}
+
+quit_apps() {
+  local pids
+  pids=$(find_pids)
+  [ -n "${pids// /}" ] || return 0
+  kill -CONT $pids 2>/dev/null
+  kill -TERM $pids 2>/dev/null
+  sleep 5
+  kill -KILL $pids 2>/dev/null
+  FROZEN=""
+}
+
+cleanup() {
+  # Never leave apps frozen when vpn-pause itself stops.
+  [ -n "${FROZEN// /}" ] && kill -CONT $FROZEN 2>/dev/null && log "vpn-pause stopped, apps resumed"
+  FROZEN=""
+}
+
+cmd_run() {
+  if [ ${#APPS[@]} -eq 0 ] || [ ${#ALLOWED[@]} -eq 0 ]; then
+    echo "Set APPS and ALLOWED in $CONFIG first (tip: connect your VPN and run: $0 learn)" >&2
+    exit 1
+  fi
+  trap cleanup EXIT
+  trap 'exit 0' INT TERM
+
+  local state=ok since=0 now ip iface last_iface="" checking=0 reason
+  log "watching: ${APPS[*]}  |  allowed: ${ALLOWED[*]}"
+
+  while :; do
+    # Fast path: the network changed (VPN tunnel gone, new Wi-Fi). Pause first, ask questions after.
+    iface=$(default_iface)
+    if [ "$state" = ok ] && [ -n "$last_iface" ] && [ "$iface" != "$last_iface" ]; then
+      log "network changed (${last_iface} -> ${iface:-none}), pausing while checking IP"
+      freeze
+      checking=1
+    fi
+    last_iface="$iface"
+
+    ip=$(get_ip)
+    if is_allowed "$ip"; then
+      if [ "$state" != ok ] || [ "$checking" = 1 ]; then
+        unfreeze
+        if [ "$state" != ok ]; then
+          log "IP $ip is allowed again, apps resumed"
+          notify "VPN is back ($ip). Apps resumed."
+        fi
+      fi
+      state=ok; checking=0
+    else
+      if [ -n "$ip" ]; then reason="IP $ip is not allowed"; else reason="no internet / IP unknown"; fi
+      now=$(date +%s)
+      if [ "$state" = ok ]; then
+        state=frozen; since=$now; checking=0
+        log "$reason, apps paused"
+        notify "$reason. Apps paused."
+      fi
+      if [ "$state" = killed ]; then
+        quit_apps   # keep closing anything reopened while the VPN is down
+      else
+        freeze
+        if [ "$KILL_AFTER" -gt 0 ] && [ $((now - since)) -ge "$KILL_AFTER" ]; then
+          log "VPN not back after ${KILL_AFTER}s, quitting apps"
+          notify "VPN still down. Quitting apps."
+          quit_apps
+          state=killed
+        fi
+      fi
+    fi
+    sleep "$INTERVAL"
+  done
+}
+
+cmd_check() {
+  local ip pids
+  ip=$(get_ip)
+  echo "public IP:  ${ip:-unknown}"
+  if is_allowed "$ip"; then echo "allowed:    yes"; else echo "allowed:    NO"; fi
+  echo "route via:  $(default_iface)"
+  pids=$(find_pids)
+  echo "app PIDs:   ${pids:-none running}"
+}
+
+cmd_learn() {
+  local ip
+  ip=$(get_ip) || { echo "Could not get your public IP." >&2; exit 1; }
+  [ -f "$CONFIG" ] || cp "$SCRIPT_DIR/config.example.sh" "$CONFIG"
+  if is_allowed "$ip"; then echo "$ip is already allowed."; return; fi
+  printf 'ALLOWED+=("%s")\n' "$ip" >> "$CONFIG"
+  echo "Added $ip to $CONFIG. Make sure your VPN was ON when you ran this."
+}
+
+cmd_resume() {
+  local pids
+  pids=$(find_pids)
+  [ -n "${pids// /}" ] && kill -CONT $pids
+  echo "Resumed: ${pids:-nothing running}"
+}
+
+cmd_install() {
+  mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOGFILE")"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$SCRIPT_DIR/vpn-pause</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$LOGFILE</string>
+  <key>StandardErrorPath</key><string>$LOGFILE</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "Installed. Runs at login. Log: $LOGFILE"
+}
+
+cmd_uninstall() {
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+  rm -f "$PLIST"
+  cmd_resume >/dev/null
+  echo "Uninstalled."
+}
+
+case "${1:-run}" in
+  run)       cmd_run ;;
+  check)     cmd_check ;;
+  learn)     cmd_learn ;;
+  resume)    cmd_resume ;;
+  install)   cmd_install ;;
+  uninstall) cmd_uninstall ;;
+  *) echo "usage: $0 [run|check|learn|resume|install|uninstall]" >&2; exit 2 ;;
+esac
