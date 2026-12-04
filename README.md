@@ -14,7 +14,7 @@ Build and install (needs Xcode Command Line Tools: `xcode-select --install`):
 
 This puts **VPN Pause.app** in /Applications and starts it. A shield appears in the menu bar. Click it to:
 
-- **Add Application…**: pick any app to protect (Claude is added by default if installed)
+- **Add Application…**: pick any app to protect (Claude and Antigravity are added by default if installed)
 - **Allow current IP**: with your VPN on, click this once (repeat for each VPN server you use)
 - **Allow current country** / **Add country…**: allow any IP in a whole country (e.g. `DE` for Germany), so switching VPN servers inside that country never pauses anything. The country is looked up once per new IP via ipinfo.io (country.is as backup) and cached for an hour. Country databases are occasionally wrong about a VPN server's location.
 - **Launch at login**: turn on and it starts automatically after every restart
@@ -48,7 +48,7 @@ chmod +x vpn-pause
 
    This creates `config.sh`. If your VPN hands out different IPs in the same range, edit `ALLOWED` and use a prefix like `"203.0.113."`. Run `learn` again on each VPN server you use.
 
-2. Edit `APPS` in `config.sh` (Claude.app is on by default).
+2. Edit `APPS` in `config.sh` (Claude.app and Antigravity.app are on by default).
 
 3. Check it:
 

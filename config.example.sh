@@ -6,6 +6,7 @@
 # Child processes (helpers, MCP servers, shell commands) are paused too.
 APPS=(
   "Claude.app"
+  "Antigravity.app"
   # "ChatGPT.app"
   # "Telegram.app"
   # "claude"

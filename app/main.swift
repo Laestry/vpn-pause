@@ -41,8 +41,10 @@ struct Settings: Codable {
         if let data = try? Data(contentsOf: file),
            let s = try? JSONDecoder().decode(Settings.self, from: data) { return s }
         var s = Settings()
-        if FileManager.default.fileExists(atPath: "/Applications/Claude.app") {
-            s.apps = ["/Applications/Claude.app"]
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        s.apps = ["Claude.app", "Antigravity.app"].compactMap { name in
+            ["/Applications/\(name)", "\(home)/Applications/\(name)"]
+                .first { FileManager.default.fileExists(atPath: $0) }
         }
         return s
     }
